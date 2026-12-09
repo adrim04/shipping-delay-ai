@@ -1,42 +1,22 @@
 erDiagram
-    datasets ||--o{ model_versions : "entrena"
-    datasets ||--o{ retrain_requests : "usa"
-    model_versions ||--o{ predictions : "genera"
-    model_versions |o--o{ retrain_requests : "resulta en"
+    uploads ||--o{ shipments : "registra filas nuevas"
+    model_versions ||--o{ shipments : "predice"
+    model_versions |o--o{ retrain_requests : "resulta de"
 
-    datasets {
+    uploads {
         INTEGER id PK
         VARCHAR filename
-        VARCHAR storage_path
-        INTEGER row_count
-        TEXT class_balance "JSON"
-        TEXT validation_notes "JSON"
+        INTEGER rows_sent "enviadas"
+        INTEGER rows_loaded "cargadas"
+        INTEGER rows_duplicate "duplicadas"
+        INTEGER rows_invalid "invalidas"
+        TEXT invalid_detail "JSON"
         TIMESTAMP uploaded_at
     }
-    model_versions {
+    shipments {
         INTEGER id PK
-        VARCHAR version UK
-        VARCHAR algorithm
-        TEXT hyperparameters "JSON"
-        INTEGER dataset_id FK
-        INTEGER train_rows
-        INTEGER test_rows
-        REAL accuracy
-        REAL precision
-        REAL recall
-        REAL f1_score
-        REAL roc_auc
-        REAL cv_roc_auc
-        TEXT confusion_matrix "JSON"
-        TEXT feature_importance "JSON"
-        TEXT comparison "JSON"
-        VARCHAR artifact_path
-        VARCHAR status "ACTIVO|INACTIVO|RECHAZADO"
-        TEXT quality_notes
-        TIMESTAMP trained_at
-    }
-    predictions {
-        INTEGER id PK
+        VARCHAR origin "CSV o PREDICCION"
+        INTEGER upload_id FK
         INTEGER model_version_id FK
         VARCHAR warehouse_block
         VARCHAR mode_of_shipment
@@ -48,15 +28,41 @@ erDiagram
         VARCHAR gender
         REAL discount_offered
         REAL weight_in_gms
-        INTEGER predicted_class
+        INTEGER predicted_class "RESULTADO IA"
         VARCHAR predicted_label
         REAL probability_delay
+        INTEGER real_class "RESULTADO REAL"
+        VARCHAR real_source "CSV o USUARIO"
+        VARCHAR fingerprint "detecta duplicados"
         TIMESTAMP created_at
+        TIMESTAMP real_updated_at
+    }
+    model_versions {
+        INTEGER id PK
+        VARCHAR version UK
+        VARCHAR algorithm
+        TEXT hyperparameters "JSON"
+        INTEGER records_used
+        INTEGER train_rows
+        INTEGER test_rows
+        REAL accuracy
+        REAL precision
+        REAL recall
+        REAL f1_score
+        REAL roc_auc
+        REAL cv_roc_auc
+        TEXT confusion_matrix "JSON"
+        TEXT feature_importance "JSON"
+        TEXT comparison "JSON"
+        BLOB model_blob "modelo entrenado"
+        VARCHAR status "ACTIVO INACTIVO RECHAZADO"
+        TEXT quality_notes
+        TIMESTAMP trained_at
     }
     retrain_requests {
         INTEGER id PK
-        INTEGER dataset_id FK
         VARCHAR algorithm
+        INTEGER records_used
         VARCHAR status
         INTEGER resulting_model_id FK
         TEXT message

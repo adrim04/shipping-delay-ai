@@ -1,6 +1,13 @@
 """
-Entrenamiento inicial siguiendo CRISP-ML(Q) – genera reportes y figuras en ../docs/.
-Uso (desde backend/):  python -m scripts.train
+Script de entrenamiento siguiendo CRISP-ML(Q).
+
+Lee los registros con resultado real desde la BASE DE DATOS (los mismos que usa la API),
+genera el análisis exploratorio y las figuras en ../docs/crisp_ml/, entrena y evalúa los
+3 algoritmos y, con --guardar, registra el modelo en la tabla model_versions (no en archivos).
+
+Uso (desde backend/, después de cargar al menos un CSV desde la interfaz):
+    python -m scripts.train            # análisis + entrenamiento, sin activar el modelo
+    python -m scripts.train --guardar  # además guarda y activa el modelo si pasa la compuerta
 """
 import json
 from pathlib import Path
@@ -8,10 +15,13 @@ from pathlib import Path
 import matplotlib
 
 matplotlib.use("Agg")
+import sys
+
 import matplotlib.pyplot as plt
 import pandas as pd
 
-from app.config import ARTIFACTS_DIR, BASE_DATASET
+from app import services
+from app.database import Base, SessionLocal, engine
 from app.ml import pipeline as ml
 
 DOCS = Path(__file__).resolve().parents[2] / "docs" / "crisp_ml"
@@ -26,7 +36,11 @@ def phase(title):
 
 # ---------- Fase 1: Comprensión del negocio y de los datos
 phase("FASE 1 – Comprensión del negocio y de los datos")
-df = ml.load_dataset(BASE_DATASET)
+Base.metadata.create_all(bind=engine)
+db = SessionLocal()
+df = services.training_dataframe(db)
+if len(df) < 500:
+    sys.exit(f"La base de datos tiene {len(df)} registros con resultado real. Carga un CSV desde la interfaz primero.")
 print(f"Dimensiones: {df.shape}")
 print(df.head())
 desc = df.describe().T.round(2)
@@ -63,8 +77,8 @@ print("\nCorrelación con el objetivo:\n", corr.round(3))
 
 # ---------- Fase 2: Ingeniería de datos (calidad)
 phase("FASE 2 – Ingeniería de datos y aseguramiento de calidad")
-report = ml.validate_dataset(df)
-print(json.dumps(report, indent=2, ensure_ascii=False))
+print("Cada fila ya fue validada al cargarse (tipos, categorías, rangos, objetivo 0/1) y no hay duplicados.")
+print("Balance de clases:", df[ml.TARGET].value_counts(normalize=True).round(3).to_dict())
 clean = ml.clean_dataset(df)
 print(f"Filas después de limpieza: {len(clean)}")
 
@@ -111,10 +125,14 @@ ax.set_title("Importancia de variables (top 10)")
 fig.tight_layout(); fig.savefig(DOCS / "06_importancia_variables.png"); plt.close(fig)
 
 # ---------- Fase 5: Despliegue (artefacto)
-phase("FASE 5 – Empaquetado del artefacto para despliegue")
-path = ml.save_model(result, ARTIFACTS_DIR, "v0-baseline")
-print(f"Modelo guardado en {path}")
+phase("FASE 5 – Registro del modelo en la base de datos")
 (DOCS / "resumen_entrenamiento.json").write_text(json.dumps({
     "algorithm": result.algorithm, "params": result.params, "metrics": result.metrics,
     "quality_gate": {"passed": ok, "failures": fails}, "feature_importance": fi,
-    "train_rows": result.train_rows, "test_rows": result.test_rows}, indent=2))
+    "records_used": len(df), "train_rows": result.train_rows, "test_rows": result.test_rows}, indent=2))
+if "--guardar" in sys.argv:
+    mv, ok, msg, used = services.train_new_version(db)
+    print(msg)
+else:
+    print("Modelo no guardado. Usa --guardar o entrena desde la interfaz (POST /api/v1/retrain).")
+db.close()

@@ -33,7 +33,7 @@
         <button class="tab active" data-tab="predict" role="tab" id="tabbtn-predict" aria-controls="tab-predict" aria-selected="true" tabindex="0" title="Predecir" aria-label="Predecir"><svg><use href="#i-predict"/></svg></button>
         <button class="tab" data-tab="history" role="tab" id="tabbtn-history" aria-controls="tab-history" aria-selected="false" tabindex="-1" title="Historial" aria-label="Historial"><svg><use href="#i-history"/></svg></button>
         <button class="tab" data-tab="metrics" role="tab" id="tabbtn-metrics" aria-controls="tab-metrics" aria-selected="false" tabindex="-1" title="Métricas del modelo" aria-label="Métricas del modelo"><svg><use href="#i-metrics"/></svg></button>
-        <button class="tab" data-tab="data" role="tab" id="tabbtn-data" aria-controls="tab-data" aria-selected="false" tabindex="-1" title="Datos y reentrenamiento" aria-label="Datos y reentrenamiento"><svg><use href="#i-data"/></svg></button>
+        <button class="tab" data-tab="data" role="tab" id="tabbtn-data" aria-controls="tab-data" aria-selected="false" tabindex="-1" title="Carga de datos y entrenamiento" aria-label="Carga de datos y entrenamiento"><svg><use href="#i-data"/></svg></button>
       </nav>
       <div class="side-bottom">
         <a class="side-link" id="docsLink" href="/docs" target="_blank" rel="noopener" title="Documentación Swagger" aria-label="Documentación Swagger"><svg><use href="#i-doc"/></svg></a>
@@ -69,7 +69,7 @@
       <section class="kpi-row" aria-label="Resumen">
         <div class="kpi-card">
           <span class="kpi-icon green"><svg><use href="#i-box"/></svg></span>
-          <div><div class="kpi-label">Predicciones registradas</div><div class="kpi-value" id="kTotal">—</div><div class="kpi-sub" id="kTotalSub">&nbsp;</div></div>
+          <div><div class="kpi-label">Registros en la base de datos</div><div class="kpi-value" id="kTotal">—</div><div class="kpi-sub" id="kTotalSub">&nbsp;</div></div>
         </div>
         <div class="kpi-card">
           <span class="kpi-icon green"><svg><use href="#i-target"/></svg></span>
@@ -88,6 +88,13 @@
       <main>
         <!-- ============ PREDECIR ============ -->
         <section id="tab-predict" class="panel active" role="tabpanel" aria-labelledby="tabbtn-predict" tabindex="0">
+          <div class="banner" id="noModelBanner" hidden>
+            <div>
+              <b>Todavía no hay un modelo entrenado.</b>
+              <span id="noModelText">La base de datos está vacía: carga un archivo CSV y entrena el primer modelo.</span>
+            </div>
+            <button type="button" class="primary" data-goto="data">Cargar CSV y entrenar</button>
+          </div>
           <div class="dash-grid">
             <form id="predictForm" class="card form-card">
               <div class="card-head">
@@ -125,10 +132,17 @@
                 <label>Peso (gramos)
                   <input name="weight_in_gms" type="number" min="1" max="20000" value="4000" required />
                 </label>
+                <label class="span-2">Resultado real (opcional, si ya se conoce)
+                  <select name="real_class">
+                    <option value="">Todavía no se conoce</option>
+                    <option value="0">A tiempo</option>
+                    <option value="1">Con retraso</option>
+                  </select>
+                </label>
               </div>
               <div class="actions">
                 <button type="button" class="ghost" id="randomBtn">Ejemplo aleatorio</button>
-                <button type="submit" class="primary">Predecir</button>
+                <button type="submit" class="primary" id="predictBtn">Predecir</button>
               </div>
             </form>
 
@@ -150,6 +164,17 @@
                   <dt>Modelo</dt><dd id="rVersion"></dd>
                   <dt>Fecha</dt><dd id="rDate"></dd>
                 </dl>
+                <div class="real-box">
+                  <div class="real-head">
+                    <span>Resultado real</span>
+                    <span id="rReal" class="pill none">Sin registrar</span>
+                  </div>
+                  <p class="muted small">¿Cómo llegó realmente el envío? Se guarda junto a la predicción.</p>
+                  <div class="real-actions">
+                    <button type="button" class="ghost" data-real="0">A tiempo</button>
+                    <button type="button" class="ghost" data-real="1">Con retraso</button>
+                  </div>
+                </div>
               </div>
             </div>
 
@@ -173,8 +198,8 @@
             <div class="card cta-card">
               <span class="cta-icon"><svg><use href="#i-retrain"/></svg></span>
               <h3>Mantén el modelo al día</h3>
-              <p class="muted">Sube datos actualizados y reentrena. El modelo nuevo solo se activa si supera los umbrales de calidad.</p>
-              <button type="button" class="primary" data-goto="data">Ir a reentrenamiento</button>
+              <p class="muted">Carga datos nuevos y reentrena. Las predicciones con resultado real también se usan para entrenar.</p>
+              <button type="button" class="primary" data-goto="data">Ir a carga y entrenamiento</button>
             </div>
           </div>
         </section>
@@ -188,6 +213,9 @@
                 <select id="histFilter" aria-label="Filtrar por resultado">
                   <option value="">Todos los resultados</option><option value="0">A tiempo</option><option value="1">Con retraso</option>
                 </select>
+                <select id="histReal" aria-label="Filtrar por resultado real">
+                  <option value="">Con y sin resultado real</option><option value="true">Con resultado real</option><option value="false">Sin resultado real</option>
+                </select>
                 <select id="histVersion" aria-label="Filtrar por versión del modelo">
                   <option value="">Todas las versiones</option>
                 </select>
@@ -199,7 +227,7 @@
                 <thead><tr>
                   <th>#</th><th>Fecha</th><th>Almacén</th><th>Envío</th><th>Llamadas</th><th>Rating</th>
                   <th>Costo</th><th>Compras</th><th>Importancia</th><th>Género</th><th>Desc.%</th><th>Peso g</th>
-                  <th>Resultado</th><th>P(retraso)</th><th>Modelo</th>
+                  <th>Resultado IA</th><th>P(retraso)</th><th>Resultado real</th><th>Modelo</th>
                 </tr></thead>
                 <tbody></tbody>
               </table>
@@ -217,6 +245,11 @@
               <button class="ghost" id="detailClose">Cerrar</button>
             </div>
             <dl class="kv detail" id="detailBody"></dl>
+            <div class="real-box inline-real">
+              <span>Registrar resultado real:</span>
+              <button type="button" class="ghost" data-detail-real="0">A tiempo</button>
+              <button type="button" class="ghost" data-detail-real="1">Con retraso</button>
+            </div>
           </div>
         </section>
 
@@ -233,22 +266,31 @@
 
         <!-- ============ DATOS / REENTRENAMIENTO ============ -->
         <section id="tab-data" class="panel" role="tabpanel" aria-labelledby="tabbtn-data" tabindex="0">
+          <div class="db-strip" id="dbStrip">
+            <div><span>Filas en la base de datos</span><b id="dbTotal">—</b></div>
+            <div><span>Cargadas desde CSV</span><b id="dbCsv">—</b></div>
+            <div><span>Predicciones</span><b id="dbPred">—</b></div>
+            <div><span>Con resultado real (para entrenar)</span><b id="dbReady">—</b></div>
+          </div>
           <div class="grid-2">
             <div class="card">
-              <h2>1 · Subir archivo de entrenamiento</h2>
-              <p class="muted">CSV con las columnas del dataset original: Warehouse_block, Mode_of_Shipment, Customer_care_calls, Customer_rating, Cost_of_the_Product, Prior_purchases, Product_importance, Gender, Discount_offered, Weight_in_gms, Reached.on.Time_Y.N (mínimo 500 filas).</p>
+              <h2>1 · Cargar archivo CSV</h2>
+              <p class="muted">Columnas del dataset original: Warehouse_block, Mode_of_Shipment, Customer_care_calls, Customer_rating, Cost_of_the_Product, Prior_purchases, Product_importance, Gender, Discount_offered, Weight_in_gms, Reached.on.Time_Y.N. La columna ID es opcional.</p>
+              <p class="muted">Cada fila se revisa: las <b>inválidas</b> y las <b>duplicadas</b> (ya existen en la base) no se cargan pero se cuentan; las <b>nuevas</b> se registran en la base de datos.</p>
               <form id="uploadForm" class="upload">
                 <input type="file" id="fileInput" accept=".csv" required />
-                <button type="submit" class="primary">Subir dataset</button>
+                <button type="submit" class="primary" id="uploadBtn">Cargar CSV</button>
               </form>
               <div id="uploadMsg" class="msg" hidden></div>
+              <details id="invalidBox" class="invalid-box" hidden>
+                <summary id="invalidSummary">Ver filas inválidas</summary>
+                <div class="table-wrap"><table id="invalidTable"></table></div>
+              </details>
             </div>
             <div class="card">
-              <h2>2 · Reentrenar el modelo</h2>
+              <h2 id="trainTitle">2 · Entrenar el modelo</h2>
+              <p class="muted" id="trainInfo">Se entrena con todas las filas de la base de datos que tienen resultado real.</p>
               <div class="fields one">
-                <label>Dataset
-                  <select id="retrainDataset"></select>
-                </label>
                 <label>Algoritmo
                   <select id="retrainAlgo">
                     <option value="auto">Automático (elige el mejor por ROC-AUC)</option>
@@ -256,11 +298,11 @@
                   </select>
                 </label>
               </div>
-              <button class="primary" id="retrainBtn">Reentrenar</button>
+              <button class="primary" id="retrainBtn">Entrenar</button>
               <div id="retrainMsg" class="msg" hidden></div>
             </div>
           </div>
-          <div class="card"><h2>Datasets registrados</h2><div class="table-wrap"><table id="dsTable"></table></div></div>
+          <div class="card"><h2>Cargas realizadas</h2><div class="table-wrap"><table id="dsTable"></table></div></div>
         </section>
       </main>
     </div>
