@@ -1,21 +1,17 @@
-"""Configuración central del servicio de IA."""
+"""Configuración central del servicio de IA.
+
+Todos los registros (datos de entrenamiento, predicciones, cargas y modelos
+entrenados) se guardan en la base de datos. El servicio no escribe archivos.
+"""
 import os
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent          # backend/
-DATA_DIR = BASE_DIR / "data"
-UPLOAD_DIR = DATA_DIR / "uploads"
-ARTIFACTS_DIR = BASE_DIR / "artifacts"
 FRONTEND_DIR = BASE_DIR.parent / "frontend"
 
-for d in (DATA_DIR, UPLOAD_DIR, ARTIFACTS_DIR):
-    d.mkdir(parents=True, exist_ok=True)
-
 # SQLite por defecto; para PostgreSQL:
-#   DATABASE_URL=postgresql+psycopg2://usuario:clave@localhost:5432/shipping_ai
-DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{BASE_DIR / 'shipping_ai.db'}")
-
-BASE_DATASET = DATA_DIR / "Train.csv"
+#   DATABASE_URL=postgresql+psycopg2://usuario:clave@localhost:5432/shipping_delay
+DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{BASE_DIR / 'shipping_delay.db'}")
 
 # Umbrales de calidad (CRISP-ML(Q)): un modelo solo se activa si los cumple.
 QUALITY_THRESHOLDS = {
@@ -24,7 +20,8 @@ QUALITY_THRESHOLDS = {
     "f1": float(os.getenv("MIN_F1", 0.60)),
 }
 
-MIN_TRAINING_ROWS = 500
+MIN_TRAINING_ROWS = 500          # registros con resultado real necesarios para entrenar
+MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 RANDOM_STATE = 42
 
 

@@ -1,11 +1,11 @@
 """
 Servicio de IA – Predicción de retrasos en envíos de e-commerce.
-Ejecutar:  uvicorn app.main:app --reload   (desde la carpeta backend/)
-Swagger UI: http://localhost:8000/docs   |   OpenAPI: http://localhost:8000/openapi.json
+Ejecutar:  uvicorn app.main:app --reload --port 8001   (desde la carpeta backend/)
+Swagger UI: http://localhost:8001/docs   |   OpenAPI: http://localhost:8001/openapi.json
+
+La base de datos empieza vacía: el primer entrenamiento se hace cargando un CSV desde la interfaz.
 """
-import tempfile
 from contextlib import asynccontextmanager
-from pathlib import Path
 
 from fastapi import Depends, FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -14,8 +14,8 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy.orm import Session
 
 from app import models, schemas, services
-from app.config import FRONTEND_DIR, utcnow
-from app.database import Base, SessionLocal, engine, get_db
+from app.config import FRONTEND_DIR, MAX_UPLOAD_BYTES, utcnow
+from app.database import Base, engine, get_db
 from app.ml.pipeline import DatasetValidationError
 
 API = "/api/v1"
@@ -23,33 +23,31 @@ API = "/api/v1"
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    Base.metadata.create_all(bind=engine)
-    db = SessionLocal()
-    try:
-        services.bootstrap(db)
-    finally:
-        db.close()
+    Base.metadata.create_all(bind=engine)     # solo crea las tablas; no carga datos ni entrena
     yield
 
 
 tags = [
-    {"name": "Predicción", "description": "Enviar datos de un envío y obtener la predicción."},
-    {"name": "Historial", "description": "Consultar predicciones realizadas anteriormente."},
+    {"name": "Carga de datos", "description": "Enviar CSV: se valida fila por fila y se registran solo las nuevas."},
+    {"name": "Registros", "description": "Filas guardadas en la base de datos (cargadas por CSV o predichas)."},
+    {"name": "Predicción", "description": "Predecir un envío y registrar su resultado real."},
+    {"name": "Historial", "description": "Predicciones anteriores con resultado IA y resultado real."},
     {"name": "Métricas", "description": "Rendimiento del modelo activo y versiones anteriores."},
-    {"name": "Datasets", "description": "Subir y listar archivos de entrenamiento."},
-    {"name": "Reentrenamiento", "description": "Reentrenar el modelo con datos actualizados."},
+    {"name": "Entrenamiento", "description": "Entrenar o reentrenar el modelo con los registros de la base de datos."},
     {"name": "Sistema", "description": "Estado del servicio."},
 ]
 
 app = FastAPI(
     title="Shipping Delay AI – API",
-    version="1.0.0",
+    version="2.0.0",
     description=(
-        "API REST que expone un modelo de **clasificación supervisada** entrenado con el dataset "
-        "*E-Commerce Shipping Data* (Kaggle, prachi13/customer-analytics). Predice si un envío "
-        "llegará **a tiempo (0)** o **con retraso (1)**.\n\n"
-        "El ciclo de vida del modelo sigue **CRISP-ML(Q)**: cada reentrenamiento pasa por una "
-        "compuerta de calidad antes de activarse."),
+        "API REST que expone un modelo de **clasificación supervisada** para predecir si un envío de "
+        "e-commerce llegará **a tiempo (0)** o **con retraso (1)** (dataset *E-Commerce Shipping Data*, Kaggle).\n\n"
+        "- La base de datos empieza **vacía**: el primer entrenamiento se hace cargando un CSV.\n"
+        "- **Todos los registros se guardan en la base de datos** (datos, predicciones y modelos), no en archivos.\n"
+        "- Cada carga se valida **fila por fila**: las inválidas y las duplicadas no se cargan, pero se cuentan.\n"
+        "- Cada predicción guarda dos resultados: el de la **IA** y el **real**, que ingresa el usuario.\n"
+        "- El ciclo de vida del modelo sigue **CRISP-ML(Q)**: cada entrenamiento pasa una compuerta de calidad."),
     openapi_tags=tags,
     lifespan=lifespan,
 )
@@ -61,67 +59,129 @@ app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], all
          summary="Estado del servicio")
 def health(db: Session = Depends(get_db)):
     mv = services.get_active_model(db)
-    return {"status": "ok", "active_model": mv.version if mv else None}
+    return {"status": "ok", "active_model": mv.version if mv else None,
+            "total_records": services.records_summary(db)["total"]}
+
+
+# ------------------------------------------------------------------ carga de datos
+@app.post(f"{API}/uploads", response_model=schemas.UploadResult, status_code=201,
+          tags=["Carga de datos"], summary="Cargar un archivo CSV (validación fila por fila)",
+          responses={422: {"description": "El archivo no es un CSV válido o le faltan columnas"}})
+async def upload_csv(file: UploadFile = File(..., description="CSV con las columnas del dataset original"),
+                     db: Session = Depends(get_db)):
+    if not (file.filename or "").lower().endswith(".csv"):
+        raise HTTPException(422, "El archivo debe ser .csv")
+    content = await file.read()
+    if len(content) > MAX_UPLOAD_BYTES:
+        raise HTTPException(413, "El archivo supera el tamaño máximo de 20 MB")
+    try:
+        return services.load_csv(db, content, file.filename)
+    except DatasetValidationError as e:
+        raise HTTPException(422, str(e))
+
+
+@app.get(f"{API}/uploads", response_model=list[schemas.UploadResult], tags=["Carga de datos"],
+         summary="Listar las cargas realizadas y sus conteos")
+def list_uploads(db: Session = Depends(get_db)):
+    rows = db.query(models.Upload).order_by(models.Upload.id.desc()).all()
+    return [services.upload_to_dict(db, u) for u in rows]
+
+
+# ------------------------------------------------------------------ registros
+@app.get(f"{API}/records/summary", response_model=schemas.RecordsSummary, tags=["Registros"],
+         summary="Cuántas filas hay en la base de datos")
+def records_summary(db: Session = Depends(get_db)):
+    return services.records_summary(db)
+
+
+@app.get(f"{API}/records", response_model=schemas.ShipmentPage, tags=["Registros"],
+         summary="Filas de la base de datos (CSV y predicciones)")
+def list_records(limit: int = Query(20, ge=1, le=500), offset: int = Query(0, ge=0),
+                 origin: str | None = Query(None, pattern="^(CSV|PREDICCION)$", description="CSV o PREDICCION"),
+                 upload_id: int | None = Query(None, description="Filas de una carga"),
+                 db: Session = Depends(get_db)):
+    q = db.query(models.Shipment)
+    if origin:
+        q = q.filter(models.Shipment.origin == origin)
+    if upload_id is not None:
+        q = q.filter(models.Shipment.upload_id == upload_id)
+    total = q.count()
+    rows = q.order_by(models.Shipment.id.desc()).offset(offset).limit(limit).all()
+    return {"total": total, "limit": limit, "offset": offset,
+            "items": [services.shipment_to_dict(s) for s in rows]}
 
 
 # ------------------------------------------------------------------ predicción
 @app.post(f"{API}/predictions", response_model=schemas.PredictionResult, status_code=201,
-          tags=["Predicción"], summary="Predecir si un envío llegará con retraso")
+          tags=["Predicción"], summary="Predecir si un envío llegará con retraso",
+          responses={503: {"description": "Todavía no hay un modelo entrenado"}})
 def create_prediction(payload: schemas.ShipmentInput, db: Session = Depends(get_db)):
     try:
-        pred, mv = services.predict(db, payload.model_dump())
+        s, mv = services.predict(db, payload.model_dump())
     except RuntimeError as e:
         raise HTTPException(503, str(e))
-    return {"id": pred.id, "predicted_class": pred.predicted_class,
-            "predicted_label": pred.predicted_label, "probability_delay": pred.probability_delay,
-            "model_version": mv.version, "created_at": pred.created_at}
+    return {"id": s.id, "predicted_class": s.predicted_class, "predicted_label": s.predicted_label,
+            "probability_delay": s.probability_delay, "real_class": s.real_class,
+            "real_label": services.label(s.real_class), "model_version": mv.version,
+            "created_at": s.created_at}
+
+
+def _get_prediction(db: Session, prediction_id: int) -> models.Shipment:
+    s = db.get(models.Shipment, prediction_id)
+    if not s or s.origin != "PREDICCION":
+        raise HTTPException(404, "Predicción no encontrada")
+    return s
+
+
+@app.patch(f"{API}/predictions/{{prediction_id}}", response_model=schemas.ShipmentRecord,
+           tags=["Predicción"], summary="Registrar el RESULTADO REAL de una predicción",
+           responses={404: {"description": "Predicción no encontrada"}})
+def set_real_result(prediction_id: int, body: schemas.RealResultIn, db: Session = Depends(get_db)):
+    s = _get_prediction(db, prediction_id)
+    return services.shipment_to_dict(services.set_real_result(db, s, body.real_class))
 
 
 # ------------------------------------------------------------------ historial
-@app.get(f"{API}/predictions", response_model=schemas.PredictionHistory, tags=["Historial"],
-         summary="Historial de predicciones (datos enviados y resultado)",
+@app.get(f"{API}/predictions", response_model=schemas.ShipmentPage, tags=["Historial"],
+         summary="Historial de predicciones (datos, resultado IA y resultado real)",
          responses={404: {"description": "Versión de modelo no encontrada"}})
 def list_predictions(limit: int = Query(20, ge=1, le=500), offset: int = Query(0, ge=0),
-                     predicted_class: int | None = Query(None, ge=0, le=1,
-                                                         description="Filtrar por clase"),
+                     predicted_class: int | None = Query(None, ge=0, le=1, description="Filtrar por resultado IA"),
+                     has_real: bool | None = Query(None, description="true: con resultado real; false: sin él"),
                      model_version: str | None = Query(None, description="Filtrar por versión del modelo"),
                      db: Session = Depends(get_db)):
-    q = db.query(models.Prediction)
+    S = models.Shipment
+    q = db.query(S).filter(S.origin == "PREDICCION")
     if predicted_class is not None:
-        q = q.filter(models.Prediction.predicted_class == predicted_class)
+        q = q.filter(S.predicted_class == predicted_class)
+    if has_real is not None:
+        q = q.filter(S.real_class.isnot(None) if has_real else S.real_class.is_(None))
     if model_version is not None:
         mv = db.query(models.ModelVersion).filter_by(version=model_version).first()
         if not mv:
             raise HTTPException(404, f"Versión de modelo no encontrada: {model_version}")
-        q = q.filter(models.Prediction.model_version_id == mv.id)
+        q = q.filter(S.model_version_id == mv.id)
     total = q.count()
-    rows = q.order_by(models.Prediction.id.desc()).offset(offset).limit(limit).all()
-    items = []
-    for p in rows:
-        d = schemas.PredictionRecord.model_validate(
-            {**{c.name: getattr(p, c.name) for c in p.__table__.columns},
-             "model_version": p.model_version.version})
-        items.append(d)
-    return {"total": total, "limit": limit, "offset": offset, "items": items}
+    rows = q.order_by(S.id.desc()).offset(offset).limit(limit).all()
+    return {"total": total, "limit": limit, "offset": offset,
+            "items": [services.shipment_to_dict(s) for s in rows]}
 
 
-@app.get(f"{API}/predictions/{{prediction_id}}", response_model=schemas.PredictionRecord,
-         tags=["Historial"], summary="Detalle de una predicción")
+@app.get(f"{API}/predictions/{{prediction_id}}", response_model=schemas.ShipmentRecord,
+         tags=["Historial"], summary="Detalle de una predicción",
+         responses={404: {"description": "Predicción no encontrada"}})
 def get_prediction(prediction_id: int, db: Session = Depends(get_db)):
-    p = db.get(models.Prediction, prediction_id)
-    if not p:
-        raise HTTPException(404, "Predicción no encontrada")
-    return {**{c.name: getattr(p, c.name) for c in p.__table__.columns},
-            "model_version": p.model_version.version}
+    return services.shipment_to_dict(_get_prediction(db, prediction_id))
 
 
 # ------------------------------------------------------------------ métricas
 @app.get(f"{API}/metrics", response_model=schemas.ModelMetrics, tags=["Métricas"],
-         summary="Métricas de rendimiento del modelo activo")
+         summary="Métricas de rendimiento del modelo activo",
+         responses={404: {"description": "Todavía no hay un modelo activo"}})
 def get_metrics(db: Session = Depends(get_db)):
     mv = services.get_active_model(db)
     if not mv:
-        raise HTTPException(404, "No hay un modelo activo")
+        raise HTTPException(404, "Todavía no hay un modelo entrenado")
     return services.model_to_dict(mv)
 
 
@@ -132,63 +192,33 @@ def list_models(db: Session = Depends(get_db)):
     return [services.model_to_dict(m) for m in rows]
 
 
-# ------------------------------------------------------------------ datasets
-@app.post(f"{API}/datasets", response_model=schemas.DatasetInfo, status_code=201,
-          tags=["Datasets"], summary="Subir un archivo CSV de entrenamiento")
-async def upload_dataset(file: UploadFile = File(..., description="CSV con las 12 columnas del dataset"),
-                         db: Session = Depends(get_db)):
-    if not file.filename.lower().endswith(".csv"):
-        raise HTTPException(400, "El archivo debe ser .csv")
-    with tempfile.NamedTemporaryFile(delete=False, suffix=".csv") as tmp:
-        tmp.write(await file.read())
-        tmp_path = Path(tmp.name)
-    try:
-        ds = services.register_dataset(db, tmp_path, file.filename)
-    except DatasetValidationError as e:
-        raise HTTPException(422, str(e))
-    except Exception as e:  # CSV ilegible
-        raise HTTPException(400, f"No se pudo leer el CSV: {e}")
-    finally:
-        tmp_path.unlink(missing_ok=True)
-    return services.dataset_to_dict(ds)
-
-
-@app.get(f"{API}/datasets", response_model=list[schemas.DatasetInfo], tags=["Datasets"],
-         summary="Listar datasets disponibles")
-def list_datasets(db: Session = Depends(get_db)):
-    rows = db.query(models.Dataset).order_by(models.Dataset.id.desc()).all()
-    return [services.dataset_to_dict(d) for d in rows]
-
-
-# ------------------------------------------------------------------ reentrenamiento
-@app.post(f"{API}/retrain", response_model=schemas.RetrainResponse, tags=["Reentrenamiento"],
-          summary="Reentrenar el modelo con un dataset (por defecto, el último subido)")
+# ------------------------------------------------------------------ entrenamiento
+@app.post(f"{API}/retrain", response_model=schemas.RetrainResponse, tags=["Entrenamiento"],
+          summary="Entrenar o reentrenar el modelo con todos los registros de la base de datos",
+          responses={409: {"description": "No hay suficientes registros con resultado real"}})
 def retrain(body: schemas.RetrainRequestIn | None = None, db: Session = Depends(get_db)):
     body = body or schemas.RetrainRequestIn()
-    if body.dataset_id:
-        ds = db.get(models.Dataset, body.dataset_id)
-        if not ds:
-            raise HTTPException(404, "Dataset no encontrado")
-    else:
-        ds = db.query(models.Dataset).order_by(models.Dataset.id.desc()).first()
     previous = services.get_active_model(db)
     prev_version = previous.version if previous else None
 
-    req = models.RetrainRequest(dataset_id=ds.id, algorithm=body.algorithm, status="EN_PROCESO")
+    req = models.RetrainRequest(algorithm=body.algorithm, status="EN_PROCESO")
     db.add(req)
     db.commit()
     try:
-        mv, ok, msg = services.train_new_version(db, ds, body.algorithm)
-        req.status, req.resulting_model_id, req.message = (
-            "COMPLETADO" if ok else "RECHAZADO"), mv.id, msg
-    except Exception as e:
-        req.status, req.message = "ERROR", str(e)
-        req.finished_at = utcnow()
+        mv, ok, msg, used = services.train_new_version(db, body.algorithm)
+    except services.NotEnoughData as e:
+        req.status, req.message, req.finished_at = "ERROR", str(e), utcnow()
         db.commit()
-        raise HTTPException(500, f"Error al reentrenar: {e}")
-    req.finished_at = utcnow()
+        raise HTTPException(409, str(e))
+    except Exception as e:
+        db.rollback()
+        req.status, req.message, req.finished_at = "ERROR", str(e), utcnow()
+        db.commit()
+        raise HTTPException(500, f"Error al entrenar: {e}")
+    req.status = "COMPLETADO" if ok else "RECHAZADO"
+    req.resulting_model_id, req.message, req.records_used, req.finished_at = mv.id, msg, used, utcnow()
     db.commit()
-    return {"request_id": req.id, "status": req.status, "message": msg,
+    return {"request_id": req.id, "status": req.status, "message": msg, "records_used": used,
             "new_model": services.model_to_dict(mv), "previous_model_version": prev_version}
 
 

@@ -1,14 +1,26 @@
 openapi: 3.1.0
 info:
   title: Shipping Delay AI – API
-  description: 'API REST que expone un modelo de **clasificación supervisada** entrenado
-    con el dataset *E-Commerce Shipping Data* (Kaggle, prachi13/customer-analytics).
-    Predice si un envío llegará **a tiempo (0)** o **con retraso (1)**.
+  description: 'API REST que expone un modelo de **clasificación supervisada** para
+    predecir si un envío de e-commerce llegará **a tiempo (0)** o **con retraso (1)**
+    (dataset *E-Commerce Shipping Data*, Kaggle).
 
 
-    El ciclo de vida del modelo sigue **CRISP-ML(Q)**: cada reentrenamiento pasa por
-    una compuerta de calidad antes de activarse.'
-  version: 1.0.0
+    - La base de datos empieza **vacía**: el primer entrenamiento se hace cargando
+    un CSV.
+
+    - **Todos los registros se guardan en la base de datos** (datos, predicciones
+    y modelos), no en archivos.
+
+    - Cada carga se valida **fila por fila**: las inválidas y las duplicadas no se
+    cargan, pero se cuentan.
+
+    - Cada predicción guarda dos resultados: el de la **IA** y el **real**, que ingresa
+    el usuario.
+
+    - El ciclo de vida del modelo sigue **CRISP-ML(Q)**: cada entrenamiento pasa una
+    compuerta de calidad.'
+  version: 2.0.0
 paths:
   /api/v1/health:
     get:
@@ -23,6 +35,113 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HealthResponse'
+  /api/v1/uploads:
+    get:
+      tags:
+      - Carga de datos
+      summary: Listar las cargas realizadas y sus conteos
+      operationId: list_uploads_api_v1_uploads_get
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                items:
+                  $ref: '#/components/schemas/UploadResult'
+                type: array
+                title: Response List Uploads Api V1 Uploads Get
+    post:
+      tags:
+      - Carga de datos
+      summary: Cargar un archivo CSV (validación fila por fila)
+      operationId: upload_csv_api_v1_uploads_post
+      requestBody:
+        content:
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/Body_upload_csv_api_v1_uploads_post'
+        required: true
+      responses:
+        '201':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UploadResult'
+        '422':
+          description: El archivo no es un CSV válido o le faltan columnas
+  /api/v1/records/summary:
+    get:
+      tags:
+      - Registros
+      summary: Cuántas filas hay en la base de datos
+      operationId: records_summary_api_v1_records_summary_get
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RecordsSummary'
+  /api/v1/records:
+    get:
+      tags:
+      - Registros
+      summary: Filas de la base de datos (CSV y predicciones)
+      operationId: list_records_api_v1_records_get
+      parameters:
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          maximum: 500
+          minimum: 1
+          default: 20
+          title: Limit
+      - name: offset
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 0
+          default: 0
+          title: Offset
+      - name: origin
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+            pattern: ^(CSV|PREDICCION)$
+          - type: 'null'
+          description: CSV o PREDICCION
+          title: Origin
+        description: CSV o PREDICCION
+      - name: upload_id
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          description: Filas de una carga
+          title: Upload Id
+        description: Filas de una carga
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ShipmentPage'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
   /api/v1/predictions:
     post:
       tags:
@@ -42,6 +161,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/PredictionResult'
+        '503':
+          description: Todavía no hay un modelo entrenado
         '422':
           description: Validation Error
           content:
@@ -51,7 +172,7 @@ paths:
     get:
       tags:
       - Historial
-      summary: Historial de predicciones (datos enviados y resultado)
+      summary: Historial de predicciones (datos, resultado IA y resultado real)
       operationId: list_predictions_api_v1_predictions_get
       parameters:
       - name: limit
@@ -80,9 +201,19 @@ paths:
             maximum: 1
             minimum: 0
           - type: 'null'
-          description: Filtrar por clase
+          description: Filtrar por resultado IA
           title: Predicted Class
-        description: Filtrar por clase
+        description: Filtrar por resultado IA
+      - name: has_real
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          description: 'true: con resultado real; false: sin él'
+          title: Has Real
+        description: 'true: con resultado real; false: sin él'
       - name: model_version
         in: query
         required: false
@@ -99,7 +230,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/PredictionHistory'
+                $ref: '#/components/schemas/ShipmentPage'
         '404':
           description: Versión de modelo no encontrada
         '422':
@@ -109,6 +240,39 @@ paths:
               schema:
                 $ref: '#/components/schemas/HTTPValidationError'
   /api/v1/predictions/{prediction_id}:
+    patch:
+      tags:
+      - Predicción
+      summary: Registrar el RESULTADO REAL de una predicción
+      operationId: set_real_result_api_v1_predictions__prediction_id__patch
+      parameters:
+      - name: prediction_id
+        in: path
+        required: true
+        schema:
+          type: integer
+          title: Prediction Id
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RealResultIn'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ShipmentRecord'
+        '404':
+          description: Predicción no encontrada
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
     get:
       tags:
       - Historial
@@ -127,7 +291,9 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/PredictionRecord'
+                $ref: '#/components/schemas/ShipmentRecord'
+        '404':
+          description: Predicción no encontrada
         '422':
           description: Validation Error
           content:
@@ -147,6 +313,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ModelMetrics'
+        '404':
+          description: Todavía no hay un modelo activo
   /api/v1/models:
     get:
       tags:
@@ -163,51 +331,12 @@ paths:
                   $ref: '#/components/schemas/ModelMetrics'
                 type: array
                 title: Response List Models Api V1 Models Get
-  /api/v1/datasets:
-    get:
-      tags:
-      - Datasets
-      summary: Listar datasets disponibles
-      operationId: list_datasets_api_v1_datasets_get
-      responses:
-        '200':
-          description: Successful Response
-          content:
-            application/json:
-              schema:
-                items:
-                  $ref: '#/components/schemas/DatasetInfo'
-                type: array
-                title: Response List Datasets Api V1 Datasets Get
-    post:
-      tags:
-      - Datasets
-      summary: Subir un archivo CSV de entrenamiento
-      operationId: upload_dataset_api_v1_datasets_post
-      requestBody:
-        content:
-          multipart/form-data:
-            schema:
-              $ref: '#/components/schemas/Body_upload_dataset_api_v1_datasets_post'
-        required: true
-      responses:
-        '201':
-          description: Successful Response
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/DatasetInfo'
-        '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
   /api/v1/retrain:
     post:
       tags:
-      - Reentrenamiento
-      summary: Reentrenar el modelo con un dataset (por defecto, el último subido)
+      - Entrenamiento
+      summary: Entrenar o reentrenar el modelo con todos los registros de la base
+        de datos
       operationId: retrain_api_v1_retrain_post
       requestBody:
         content:
@@ -224,6 +353,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/RetrainResponse'
+        '409':
+          description: No hay suficientes registros con resultado real
         '422':
           description: Validation Error
           content:
@@ -232,49 +363,17 @@ paths:
                 $ref: '#/components/schemas/HTTPValidationError'
 components:
   schemas:
-    Body_upload_dataset_api_v1_datasets_post:
+    Body_upload_csv_api_v1_uploads_post:
       properties:
         file:
           type: string
           contentMediaType: application/octet-stream
           title: File
-          description: CSV con las 12 columnas del dataset
+          description: CSV con las columnas del dataset original
       type: object
       required:
       - file
-      title: Body_upload_dataset_api_v1_datasets_post
-    DatasetInfo:
-      properties:
-        id:
-          type: integer
-          title: Id
-        filename:
-          type: string
-          title: Filename
-        row_count:
-          type: integer
-          title: Row Count
-        class_balance:
-          additionalProperties: true
-          type: object
-          title: Class Balance
-        validation_notes:
-          items: {}
-          type: array
-          title: Validation Notes
-        uploaded_at:
-          type: string
-          format: date-time
-          title: Uploaded At
-      type: object
-      required:
-      - id
-      - filename
-      - row_count
-      - class_balance
-      - validation_notes
-      - uploaded_at
-      title: DatasetInfo
+      title: Body_upload_csv_api_v1_uploads_post
     HTTPValidationError:
       properties:
         detail:
@@ -294,11 +393,29 @@ components:
           - type: string
           - type: 'null'
           title: Active Model
+        total_records:
+          type: integer
+          title: Total Records
       type: object
       required:
       - status
       - active_model
+      - total_records
       title: HealthResponse
+    InvalidRow:
+      properties:
+        line:
+          type: integer
+          title: Line
+          description: Número de línea en el CSV (la 1 es el encabezado)
+        reason:
+          type: string
+          title: Reason
+      type: object
+      required:
+      - line
+      - reason
+      title: InvalidRow
     ModelMetrics:
       properties:
         id:
@@ -317,9 +434,9 @@ components:
           additionalProperties: true
           type: object
           title: Hyperparameters
-        dataset_id:
+        records_used:
           type: integer
-          title: Dataset Id
+          title: Records Used
         train_rows:
           anyOf:
           - type: integer
@@ -382,7 +499,7 @@ components:
       - algorithm
       - status
       - hyperparameters
-      - dataset_id
+      - records_used
       - train_rows
       - test_rows
       - accuracy
@@ -398,99 +515,6 @@ components:
       - quality_notes
       - trained_at
       title: ModelMetrics
-    PredictionHistory:
-      properties:
-        total:
-          type: integer
-          title: Total
-        limit:
-          type: integer
-          title: Limit
-        offset:
-          type: integer
-          title: Offset
-        items:
-          items:
-            $ref: '#/components/schemas/PredictionRecord'
-          type: array
-          title: Items
-      type: object
-      required:
-      - total
-      - limit
-      - offset
-      - items
-      title: PredictionHistory
-    PredictionRecord:
-      properties:
-        id:
-          type: integer
-          title: Id
-        warehouse_block:
-          type: string
-          title: Warehouse Block
-        mode_of_shipment:
-          type: string
-          title: Mode Of Shipment
-        customer_care_calls:
-          type: integer
-          title: Customer Care Calls
-        customer_rating:
-          type: integer
-          title: Customer Rating
-        cost_of_the_product:
-          type: number
-          title: Cost Of The Product
-        prior_purchases:
-          type: integer
-          title: Prior Purchases
-        product_importance:
-          type: string
-          title: Product Importance
-        gender:
-          type: string
-          title: Gender
-        discount_offered:
-          type: number
-          title: Discount Offered
-        weight_in_gms:
-          type: number
-          title: Weight In Gms
-        predicted_class:
-          type: integer
-          title: Predicted Class
-        predicted_label:
-          type: string
-          title: Predicted Label
-        probability_delay:
-          type: number
-          title: Probability Delay
-        model_version:
-          type: string
-          title: Model Version
-        created_at:
-          type: string
-          format: date-time
-          title: Created At
-      type: object
-      required:
-      - id
-      - warehouse_block
-      - mode_of_shipment
-      - customer_care_calls
-      - customer_rating
-      - cost_of_the_product
-      - prior_purchases
-      - product_importance
-      - gender
-      - discount_offered
-      - weight_in_gms
-      - predicted_class
-      - predicted_label
-      - probability_delay
-      - model_version
-      - created_at
-      title: PredictionRecord
     PredictionResult:
       properties:
         id:
@@ -499,7 +523,7 @@ components:
         predicted_class:
           type: integer
           title: Predicted Class
-          description: 0 = a tiempo, 1 = con retraso
+          description: 'RESULTADO DE PREDICCIÓN (IA): 0 = a tiempo, 1 = con retraso'
         predicted_label:
           type: string
           title: Predicted Label
@@ -507,6 +531,17 @@ components:
           type: number
           title: Probability Delay
           description: Probabilidad de retraso (0-1)
+        real_class:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Real Class
+          description: RESULTADO REAL ingresado por el usuario
+        real_label:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Real Label
         model_version:
           type: string
           title: Model Version
@@ -523,14 +558,52 @@ components:
       - model_version
       - created_at
       title: PredictionResult
+    RealResultIn:
+      properties:
+        real_class:
+          type: integer
+          enum:
+          - 0
+          - 1
+          title: Real Class
+          description: 'RESULTADO REAL: 0 = a tiempo, 1 = con retraso'
+      type: object
+      required:
+      - real_class
+      title: RealResultIn
+    RecordsSummary:
+      properties:
+        total:
+          type: integer
+          title: Total
+          description: Filas totales en la tabla shipments
+        from_csv:
+          type: integer
+          title: From Csv
+        predictions:
+          type: integer
+          title: Predictions
+        predictions_with_real:
+          type: integer
+          title: Predictions With Real
+        training_ready:
+          type: integer
+          title: Training Ready
+          description: Filas con resultado real (sirven para entrenar)
+        min_training_rows:
+          type: integer
+          title: Min Training Rows
+      type: object
+      required:
+      - total
+      - from_csv
+      - predictions
+      - predictions_with_real
+      - training_ready
+      - min_training_rows
+      title: RecordsSummary
     RetrainRequestIn:
       properties:
-        dataset_id:
-          anyOf:
-          - type: integer
-          - type: 'null'
-          title: Dataset Id
-          description: Dataset a usar. Si se omite, se usa el último subido.
         algorithm:
           type: string
           enum:
@@ -555,6 +628,9 @@ components:
         message:
           type: string
           title: Message
+        records_used:
+          type: integer
+          title: Records Used
         new_model:
           anyOf:
           - $ref: '#/components/schemas/ModelMetrics'
@@ -569,6 +645,7 @@ components:
       - request_id
       - status
       - message
+      - records_used
       - new_model
       - previous_model_version
       title: RetrainResponse
@@ -607,7 +684,7 @@ components:
         cost_of_the_product:
           type: number
           maximum: 2000.0
-          exclusiveMinimum: 0.0
+          minimum: 1.0
           title: Cost Of The Product
           description: Costo del producto (USD)
         prior_purchases:
@@ -640,9 +717,19 @@ components:
         weight_in_gms:
           type: number
           maximum: 20000.0
-          exclusiveMinimum: 0.0
+          minimum: 1.0
           title: Weight In Gms
           description: Peso en gramos
+        real_class:
+          anyOf:
+          - type: integer
+            enum:
+            - 0
+            - 1
+          - type: 'null'
+          title: Real Class
+          description: RESULTADO REAL si ya se conoce (0 = a tiempo, 1 = con retraso).
+            Opcional.
       type: object
       required:
       - warehouse_block
@@ -668,6 +755,188 @@ components:
         product_importance: medium
         warehouse_block: F
         weight_in_gms: 1500
+    ShipmentPage:
+      properties:
+        total:
+          type: integer
+          title: Total
+        limit:
+          type: integer
+          title: Limit
+        offset:
+          type: integer
+          title: Offset
+        items:
+          items:
+            $ref: '#/components/schemas/ShipmentRecord'
+          type: array
+          title: Items
+      type: object
+      required:
+      - total
+      - limit
+      - offset
+      - items
+      title: ShipmentPage
+    ShipmentRecord:
+      properties:
+        id:
+          type: integer
+          title: Id
+        origin:
+          type: string
+          title: Origin
+          description: CSV (cargado desde archivo) o PREDICCION (hecho en el sistema)
+        upload_id:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Upload Id
+        warehouse_block:
+          type: string
+          title: Warehouse Block
+        mode_of_shipment:
+          type: string
+          title: Mode Of Shipment
+        customer_care_calls:
+          type: integer
+          title: Customer Care Calls
+        customer_rating:
+          type: integer
+          title: Customer Rating
+        cost_of_the_product:
+          type: number
+          title: Cost Of The Product
+        prior_purchases:
+          type: integer
+          title: Prior Purchases
+        product_importance:
+          type: string
+          title: Product Importance
+        gender:
+          type: string
+          title: Gender
+        discount_offered:
+          type: number
+          title: Discount Offered
+        weight_in_gms:
+          type: number
+          title: Weight In Gms
+        predicted_class:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Predicted Class
+        predicted_label:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Predicted Label
+        probability_delay:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Probability Delay
+        real_class:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Real Class
+        real_label:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Real Label
+        real_source:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Real Source
+        model_version:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Model Version
+        created_at:
+          type: string
+          format: date-time
+          title: Created At
+      type: object
+      required:
+      - id
+      - origin
+      - upload_id
+      - warehouse_block
+      - mode_of_shipment
+      - customer_care_calls
+      - customer_rating
+      - cost_of_the_product
+      - prior_purchases
+      - product_importance
+      - gender
+      - discount_offered
+      - weight_in_gms
+      - predicted_class
+      - predicted_label
+      - probability_delay
+      - real_class
+      - real_label
+      - real_source
+      - model_version
+      - created_at
+      title: ShipmentRecord
+      description: 'Una fila de la tabla shipments: datos del envío + resultado IA
+        + resultado real.'
+    UploadResult:
+      properties:
+        id:
+          type: integer
+          title: Id
+        filename:
+          type: string
+          title: Filename
+        rows_sent:
+          type: integer
+          title: Rows Sent
+        rows_loaded:
+          type: integer
+          title: Rows Loaded
+        rows_duplicate:
+          type: integer
+          title: Rows Duplicate
+        rows_invalid:
+          type: integer
+          title: Rows Invalid
+        message:
+          type: string
+          title: Message
+        invalid_rows:
+          items:
+            $ref: '#/components/schemas/InvalidRow'
+          type: array
+          title: Invalid Rows
+          description: Detalle de filas inválidas (máx. 100)
+        total_records:
+          type: integer
+          title: Total Records
+          description: Filas en la base de datos después de la carga
+        uploaded_at:
+          type: string
+          format: date-time
+          title: Uploaded At
+      type: object
+      required:
+      - id
+      - filename
+      - rows_sent
+      - rows_loaded
+      - rows_duplicate
+      - rows_invalid
+      - message
+      - invalid_rows
+      - total_records
+      - uploaded_at
+      title: UploadResult
     ValidationError:
       properties:
         loc:
@@ -695,15 +964,17 @@ components:
       - type
       title: ValidationError
 tags:
+- name: Carga de datos
+  description: 'Enviar CSV: se valida fila por fila y se registran solo las nuevas.'
+- name: Registros
+  description: Filas guardadas en la base de datos (cargadas por CSV o predichas).
 - name: Predicción
-  description: Enviar datos de un envío y obtener la predicción.
+  description: Predecir un envío y registrar su resultado real.
 - name: Historial
-  description: Consultar predicciones realizadas anteriormente.
+  description: Predicciones anteriores con resultado IA y resultado real.
 - name: Métricas
   description: Rendimiento del modelo activo y versiones anteriores.
-- name: Datasets
-  description: Subir y listar archivos de entrenamiento.
-- name: Reentrenamiento
-  description: Reentrenar el modelo con datos actualizados.
+- name: Entrenamiento
+  description: Entrenar o reentrenar el modelo con los registros de la base de datos.
 - name: Sistema
   description: Estado del servicio.

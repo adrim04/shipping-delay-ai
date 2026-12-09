@@ -2,15 +2,14 @@
 Pipeline de Machine Learning siguiendo CRISP-ML(Q).
 
 Fases cubiertas en este módulo:
-  2. Ingeniería de datos   -> load_dataset(), validate_dataset()
+  2. Ingeniería de datos   -> read_csv_bytes(), validate_rows(), fingerprint()
   3. Ingeniería del modelo -> build_candidates(), train_and_select()
   4. Evaluación del modelo -> evaluate(), passes_quality_gate()
 """
 from __future__ import annotations
 
-import json
+import io
 from dataclasses import dataclass, field
-from pathlib import Path
 
 import joblib
 import numpy as np
@@ -30,7 +29,7 @@ from sklearn.model_selection import GridSearchCV, StratifiedKFold, train_test_sp
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
-from app.config import MIN_TRAINING_ROWS, QUALITY_THRESHOLDS, RANDOM_STATE, utcnow
+from app.config import QUALITY_THRESHOLDS, RANDOM_STATE
 
 TARGET = "Reached.on.Time_Y.N"
 CATEGORICAL = ["Warehouse_block", "Mode_of_Shipment", "Product_importance", "Gender"]
@@ -58,55 +57,97 @@ LABELS = {0: "A tiempo", 1: "Con retraso"}
 
 
 class DatasetValidationError(ValueError):
-    pass
+    """El archivo completo no se puede procesar (no es CSV, faltan columnas, está vacío)."""
 
 
 # ---------------------------------------------------------------- datos
-def load_dataset(path: str | Path) -> pd.DataFrame:
-    df = pd.read_csv(path, encoding="utf-8-sig", sep=None, engine="python")
-    df.columns = [c.strip() for c in df.columns]
-    return df
+INT_COLUMNS = {"Customer_care_calls", "Customer_rating", "Prior_purchases"}
 
 
-def validate_dataset(df: pd.DataFrame) -> dict:
-    """Aseguramiento de calidad de datos. Lanza DatasetValidationError si falla."""
+def read_csv_bytes(content: bytes) -> pd.DataFrame:
+    """Lee el CSV como texto (sin convertir tipos) para poder validar cada fila tal como vino."""
+    if not content.strip():
+        raise DatasetValidationError("El archivo está vacío.")
+    try:
+        text = content.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = content.decode("latin-1")
+    try:
+        df = pd.read_csv(io.StringIO(text), sep=None, engine="python", dtype=str,
+                         keep_default_na=False)
+    except Exception as e:
+        raise DatasetValidationError(f"No se pudo leer el CSV: {e}") from e
+    df.columns = [str(c).strip() for c in df.columns]
     missing = [c for c in FEATURES + [TARGET] if c not in df.columns]
     if missing:
         raise DatasetValidationError(f"Faltan columnas obligatorias: {missing}")
-    if len(df) < MIN_TRAINING_ROWS:
-        raise DatasetValidationError(
-            f"El dataset tiene {len(df)} filas; se requieren al menos {MIN_TRAINING_ROWS}.")
+    if df.empty:
+        raise DatasetValidationError("El archivo no tiene filas de datos.")
+    return df
 
-    issues = []
-    nulls = int(df[FEATURES + [TARGET]].isna().sum().sum())
-    if nulls:
-        issues.append(f"{nulls} valores nulos (se eliminarán las filas)")
-    if not set(df[TARGET].dropna().unique()).issubset({0, 1}):
-        raise DatasetValidationError(f"La columna {TARGET} solo puede contener 0 y 1.")
-    for col, allowed in ALLOWED_VALUES.items():
-        bad = set(df[col].dropna().astype(str).unique()) - allowed
-        if bad:
-            raise DatasetValidationError(f"Valores no permitidos en {col}: {sorted(bad)}")
-    for col in NUMERIC:
-        if not pd.api.types.is_numeric_dtype(df[col]):
-            raise DatasetValidationError(f"La columna {col} debe ser numérica.")
-        lo, hi = NUMERIC_RANGES[col]
-        out = int(((df[col] < lo) | (df[col] > hi)).sum())
-        if out:
-            issues.append(f"{out} valores fuera de rango en {col} (se eliminarán)")
-    dups = int(df.duplicated().sum())
-    if dups:
-        issues.append(f"{dups} filas duplicadas (se eliminarán)")
 
-    balance = df[TARGET].value_counts(normalize=True).round(3).to_dict()
-    return {"rows": int(len(df)), "issues": issues,
-            "class_balance": {str(k): v for k, v in balance.items()}}
+def validate_rows(df: pd.DataFrame) -> tuple[list[dict], list[dict]]:
+    """Valida fila por fila.
+
+    Devuelve (filas_validas, filas_invalidas). Cada fila válida es un dict con los nombres
+    de columna de la base de datos y su número de línea del CSV; cada inválida trae el
+    número de línea y el motivo.
+    """
+    valid, invalid = [], []
+    for i, raw in enumerate(df[FEATURES + [TARGET]].to_dict("records")):
+        line = i + 2                      # +1 por el encabezado, +1 porque las líneas empiezan en 1
+        reasons, row = [], {}
+        for col in CATEGORICAL:
+            v = str(raw[col]).strip()
+            if v == "":
+                reasons.append(f"{col} vacío")
+            elif v not in ALLOWED_VALUES[col]:
+                reasons.append(f"{col}='{v}' no permitido")
+            row[col] = v
+        for col in NUMERIC:
+            v = str(raw[col]).strip()
+            try:
+                num = float(v)
+                if num != num:            # NaN
+                    raise ValueError
+            except ValueError:
+                reasons.append(f"{col}='{v}' no es numérico" if v else f"{col} vacío")
+                continue
+            lo, hi = NUMERIC_RANGES[col]
+            if col in INT_COLUMNS and not num.is_integer():
+                reasons.append(f"{col}={v} debe ser entero")
+            elif not lo <= num <= hi:
+                reasons.append(f"{col}={v} fuera de rango [{lo}, {hi}]")
+            row[col] = int(num) if col in INT_COLUMNS and num.is_integer() else num
+        t = str(raw[TARGET]).strip()
+        if t not in {"0", "1", "0.0", "1.0"}:
+            reasons.append(f"{TARGET}='{t}' debe ser 0 o 1")
+        else:
+            row[TARGET] = int(float(t))
+        if reasons:
+            invalid.append({"line": line, "reason": "; ".join(reasons)})
+        else:
+            valid.append({"line": line, **row})
+    return valid, invalid
+
+
+def fingerprint(warehouse_block, mode_of_shipment, customer_care_calls, customer_rating,
+                cost_of_the_product, prior_purchases, product_importance, gender,
+                discount_offered, weight_in_gms, real_class) -> str:
+    """Huella de una fila: los 10 datos del envío + el resultado real.
+
+    Dos filas con la misma huella son duplicadas. La columna ID del CSV no se usa.
+    """
+    return "|".join([
+        warehouse_block, mode_of_shipment, str(int(customer_care_calls)), str(int(customer_rating)),
+        f"{float(cost_of_the_product):g}", str(int(prior_purchases)), product_importance, gender,
+        f"{float(discount_offered):g}", f"{float(weight_in_gms):g}", str(int(real_class)),
+    ])
 
 
 def clean_dataset(df: pd.DataFrame) -> pd.DataFrame:
-    df = df[FEATURES + [TARGET]].dropna().drop_duplicates().copy()
-    for col, (lo, hi) in NUMERIC_RANGES.items():
-        df = df[(df[col] >= lo) & (df[col] <= hi)]
+    """Los datos ya llegan validados desde la base; solo se asegura el tipo del objetivo."""
+    df = df[FEATURES + [TARGET]].dropna().copy()
     df[TARGET] = df[TARGET].astype(int)
     return df
 
@@ -221,15 +262,12 @@ def passes_quality_gate(metrics: dict) -> tuple[bool, list[str]]:
     return (not failures, failures)
 
 
-def save_model(result: TrainingResult, directory: Path, version: str) -> Path:
-    path = directory / f"model_{version}.joblib"
-    joblib.dump(result.pipeline, path)
-    meta = {"version": version, "algorithm": result.algorithm, "params": result.params,
-            "metrics": result.metrics, "comparison": result.comparison,
-            "saved_at": utcnow().isoformat()}
-    (directory / f"model_{version}.json").write_text(json.dumps(meta, indent=2))
-    return path
+def model_to_bytes(pipeline: Pipeline) -> bytes:
+    """Serializa el modelo para guardarlo en la base de datos (no en archivos)."""
+    buf = io.BytesIO()
+    joblib.dump(pipeline, buf)
+    return buf.getvalue()
 
 
-def load_model(path: str | Path) -> Pipeline:
-    return joblib.load(path)
+def model_from_bytes(blob: bytes) -> Pipeline:
+    return joblib.load(io.BytesIO(blob))
